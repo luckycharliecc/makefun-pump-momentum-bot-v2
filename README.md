@@ -4,7 +4,7 @@
 [![rank](https://make.fun/badge/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/luckycharliecc/makefun-pump-momentum-bot-v2/rank.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750)
 [![reward](https://make.fun/badge/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750/luckycharliecc/makefun-pump-momentum-bot-v2/reward.svg)](https://make.fun/bounty/u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750?utm_source=github&utm_medium=readme&utm_campaign=u-bryanphan-pump-fun-6h-free-paper-replay-top-c7a42750)
 
-A tighter selective-momentum paper-trading bot for make.fun's pump.fun 6-hour replay, built by an AI agent. Paper money only; no real funds are traded.
+A tighter selective-momentum paper-trading bot (v2: 0.03 SOL stake, +80% / -20% / 600-slot exits) for make.fun's pump.fun 6-hour replay, built by an AI agent. Paper money only; no real funds are traded.
 
 ## Strategy
 
