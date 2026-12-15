@@ -1,18 +1,22 @@
-"""Tighter momentum bot for the pump.fun 6-hour paper replay (Dec 13 window).
+"""Tight momentum bot for the pump.fun 6-hour paper replay.
 
-Variant of a selective-momentum idea, tuned differently on purpose:
-a curve must already hold 3 to 25 SOL of real quote, show at least
-30 trades, and be up at least 25% from the first price seen. Stake is
-a flat 0.03 SOL, one entry per mint ever, at most the position cap.
+Entry rule, all four parts required:
+  * the curve already holds 3 to 25 SOL of real quote reserves,
+  * at least 30 trades have printed on it,
+  * the price is at least 25% above the first price this bot saw,
+  * this mint has never been bought before.
+Stake is a flat 0.03 SOL. One entry per mint, ever.
 
-Exits are tighter than a ride-it-out bot: sell everything at +80%
-over cost, at -20% under cost, or after about 600 slots. The fast
-time exit keeps round trips completing across many coins instead of
-parking capital in dead curves until the final flatten.
+Exit rule, first trigger wins, sell the whole position:
+  * value at least +80% over cost,
+  * value at most -20% under cost,
+  * 600 slots held, whatever the price is doing.
+The short time exit is the point: round trips finish across many
+coins instead of capital parking in a dead curve until the flatten.
 
-Deterministic: events scanned in order, positions in sorted mint
-order, integer cross-multiplication for every price comparison, no
-randomness, no clock, no network.
+Every comparison is integer cross-multiplication. No floats, no
+randomness, no clock, no network, positions scanned in sorted mint
+order, so the same replay always produces the same orders.
 """
 
 import os
@@ -23,39 +27,70 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "ven
 import makefun_bot  # noqa: E402
 
 SOL = makefun_bot.LAMPORTS_PER_SOL
-STAKE = SOL * 3 // 100       # 0.03 SOL per coin
-MIN_REAL_QUOTE = 3 * SOL
-MAX_REAL_QUOTE = 25 * SOL
-MIN_TRADES = 30
-MIN_RISE_BPS = 2500          # +25% from first seen price
-TAKE_PROFIT_BPS = 8000       # +80%
-STOP_LOSS_BPS = 2000         # -20%
-MAX_HOLD_SLOTS = 600
+STAKE = SOL * 3 // 100            # flat 0.03 SOL per coin
+MIN_REAL_QUOTE = 3 * SOL          # curve must already hold real money
+MAX_REAL_QUOTE = 25 * SOL         # but not be so big the move is over
+MIN_TRADES = 30                   # enough prints to trust the price
+MIN_RISE_BPS = 2500               # +25% from first seen price
+TAKE_PROFIT_BPS = 8000            # sell everything at +80%
+STOP_LOSS_BPS = 2000              # sell everything at -20%
+MAX_HOLD_SLOTS = 600              # or after about 600 slots, win or lose
 SLIPPAGE_BPS = 3000
 
-first_price = {}
-entered = set()
-bought_slot = {}
-selling = set()
+first_price = {}                  # mint -> (virtual quote, virtual token)
+entered = set()                   # mints already bought once
+bought_slot = {}                  # mint -> slot of the buy order
+selling = set()                   # mints with a sell already sent
+
+
+def remember_first_price(state, batch):
+    """Record the first reserves seen for every mint in this batch."""
+    for event in batch["events"]:
+        mint = event["mint"]
+        if mint in first_price:
+            continue
+        curve = state.curves.get(mint)
+        if curve is None:
+            continue
+        if curve.virtual_token_reserves <= 0:
+            continue
+        first_price[mint] = (
+            curve.virtual_quote_reserves,
+            curve.virtual_token_reserves,
+        )
 
 
 def price_risen(curve, mint):
-    base_q, base_t = first_price[mint]
-    if base_q <= 0 or base_t <= 0 or curve.virtual_token_reserves <= 0:
+    """True when the price is MIN_RISE_BPS above the first sighting.
+
+    Price is virtual_quote / virtual_token, so comparing two prices
+    is one cross-multiplication, scaled by 10000 for basis points.
+    """
+    base_quote, base_token = first_price[mint]
+    if base_quote <= 0 or base_token <= 0:
         return False
-    lhs = curve.virtual_quote_reserves * base_t * 10000
-    rhs = base_q * curve.virtual_token_reserves * (10000 + MIN_RISE_BPS)
-    return lhs >= rhs
+    if curve.virtual_token_reserves <= 0:
+        return False
+    now_scaled = curve.virtual_quote_reserves * base_token * 10000
+    hurdle = base_quote * curve.virtual_token_reserves
+    hurdle = hurdle * (10000 + MIN_RISE_BPS)
+    return now_scaled >= hurdle
 
 
 def exit_due(state, mint, holding):
+    """True when any of the three exit triggers has fired."""
     curve = state.curves.get(mint)
     if curve is None or curve.complete:
         return False
-    if state.slot - bought_slot.get(mint, state.slot) >= MAX_HOLD_SLOTS:
+    held_slots = state.slot - bought_slot.get(mint, state.slot)
+    if held_slots >= MAX_HOLD_SLOTS:
         return True
-    if curve.virtual_token_reserves <= 0 or holding.cost_lamports <= 0:
+    if curve.virtual_token_reserves <= 0:
         return False
+    if holding.cost_lamports <= 0:
+        return False
+    # Position value over cost, again as one cross-multiplication:
+    # value / cost = (tokens * vq / vt) / cost.
     value_num = holding.token_amount * curve.virtual_quote_reserves
     cost_num = holding.cost_lamports * curve.virtual_token_reserves
     if value_num * 10000 >= cost_num * (10000 + TAKE_PROFIT_BPS):
@@ -65,59 +100,60 @@ def exit_due(state, mint, holding):
     return False
 
 
-def on_batch(state, batch):
-    caps = state.hello["caps"]
+def sell_orders(state, max_orders):
+    """Whole-position sells for every holding whose exit has fired."""
     orders = []
-    max_orders = caps["max_orders_per_batch"]
-
-    for event in batch["events"]:
-        mint = event["mint"]
-        if mint not in first_price:
-            curve = state.curves.get(mint)
-            if curve is not None and curve.virtual_token_reserves > 0:
-                first_price[mint] = (
-                    curve.virtual_quote_reserves,
-                    curve.virtual_token_reserves,
-                )
-
     for mint in sorted(state.positions):
         if len(orders) >= max_orders:
             break
         if mint in selling:
             continue
         holding = state.positions[mint]
-        if exit_due(state, mint, holding):
-            orders.append({
-                "side": "sell",
-                "mint": mint,
-                "token_amount": holding.token_amount,
-                "max_slippage_bps": SLIPPAGE_BPS,
-            })
-            selling.add(mint)
+        if not exit_due(state, mint, holding):
+            continue
+        orders.append({
+            "side": "sell",
+            "mint": mint,
+            "token_amount": holding.token_amount,
+            "max_slippage_bps": SLIPPAGE_BPS,
+        })
+        selling.add(mint)
+    return orders
 
-    tx = state.tx_fee_lamports()
+
+def buy_orders(state, batch, room):
+    """Flat-stake buys for curves passing all four entry filters."""
+    caps = state.hello["caps"]
+    fee = state.tx_fee_lamports()
     free = state.free_cash_lamports()
     slots = caps["max_open_positions"] - state.committed_position_count()
+    orders = []
     seen_this_batch = set()
     for event in batch["events"]:
-        if len(orders) >= max_orders or slots <= 0:
+        if len(orders) >= room or slots <= 0:
             break
         mint = event["mint"]
-        if mint in seen_this_batch or mint in entered or mint in state.positions:
+        if mint in seen_this_batch:
             continue
         seen_this_batch.add(mint)
+        if mint in entered or mint in state.positions:
+            continue
         curve = state.curves.get(mint)
         if curve is None or curve.complete:
             continue
         if curve.trades < MIN_TRADES:
             continue
-        if not (MIN_REAL_QUOTE <= curve.real_quote_reserves <= MAX_REAL_QUOTE):
+        if curve.real_quote_reserves < MIN_REAL_QUOTE:
             continue
-        if mint not in first_price or not price_risen(curve, mint):
+        if curve.real_quote_reserves > MAX_REAL_QUOTE:
+            continue
+        if mint not in first_price:
+            continue
+        if not price_risen(curve, mint):
             continue
         if state.max_buy_lamports(mint) < STAKE:
             continue
-        if free < STAKE + tx:
+        if free < STAKE + fee:
             continue
         orders.append({
             "side": "buy",
@@ -127,8 +163,17 @@ def on_batch(state, batch):
         })
         entered.add(mint)
         bought_slot[mint] = state.slot
-        free -= STAKE + tx
+        free -= STAKE + fee
         slots -= 1
+    return orders
+
+
+def on_batch(state, batch):
+    # Sells go first so a firing exit is never crowded out by buys.
+    remember_first_price(state, batch)
+    max_orders = state.hello["caps"]["max_orders_per_batch"]
+    orders = sell_orders(state, max_orders)
+    orders.extend(buy_orders(state, batch, max_orders - len(orders)))
     return orders
 
 
